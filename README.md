@@ -74,6 +74,8 @@ From then on a scan runs about every **10 minutes**. Notes:
   **Run workflow**.
 * If a scan cannot download some realms it re-uses those realms' data from the previous deploy and marks them
   *stale* in the UI; if Blizzard's API is down entirely the workflow fails and the previous deployment stays live.
+  A realm whose auction house has no data at all (a newly opened realm, for example) is treated as empty, not as a
+  failure.
 
 ## Using the site
 

@@ -14,6 +14,10 @@ function jsonResponse(body: unknown, init: { status?: number; headers?: Record<s
 interface FakeOptions {
   realm1Status?: number
   realm1Failures?: number
+  /** Realm 1 answers 200 without an "auctions" list (a damaged response for a realm that has listings). */
+  realm1NoAuctionList?: boolean
+  /** Adds connected realm 3 ("Talebound"), whose auction endpoint never returns an "auctions" list. */
+  emptyRealm3?: boolean
 }
 
 /** A fake Blizzard API with two connected realms. */
@@ -26,7 +30,13 @@ function fakeApi(opts: FakeOptions = {}) {
     calls.push({ url, headers })
     if (url.startsWith('https://oauth.battle.net/token')) return jsonResponse({ access_token: 'tok', token_type: 'bearer', expires_in: 86399 })
     if (url.includes('/connected-realm/index')) {
-      return jsonResponse({ connected_realms: [{ href: 'https://us.api.blizzard.com/data/wow/connected-realm/2?namespace=dynamic-us' }, { href: 'https://us.api.blizzard.com/data/wow/connected-realm/1?namespace=dynamic-us' }] })
+      const hrefs = [2, 1, ...(opts.emptyRealm3 ? [3] : [])].map((id) => ({ href: `https://us.api.blizzard.com/data/wow/connected-realm/${id}?namespace=dynamic-us` }))
+      return jsonResponse({ connected_realms: hrefs })
+    }
+    if (/\/connected-realm\/3\?/.test(url)) return jsonResponse({ id: 3, realms: [{ id: 9, name: 'Talebound', slug: 'talebound' }] })
+    if (url.includes('/connected-realm/3/auctions')) {
+      if (headers['if-modified-since'] === LAST_MOD_1) return new Response(null, { status: 304 })
+      return jsonResponse({ _links: { self: { href: url } }, connected_realm: { href: 'x' } }, { headers: { 'last-modified': LAST_MOD_1 } })
     }
     if (/\/connected-realm\/1\?/.test(url)) return jsonResponse({ id: 1, realms: [{ id: 1, name: 'Illidan', slug: 'illidan' }] })
     if (/\/connected-realm\/2\?/.test(url)) return jsonResponse({ id: 2, realms: [{ id: 3, name: 'Winterhoof', slug: 'winterhoof' }, { id: 2, name: 'Kilrogg', slug: 'kilrogg' }] })
@@ -36,6 +46,7 @@ function fakeApi(opts: FakeOptions = {}) {
         return new Response('upstream error', { status: 503 })
       }
       if (opts.realm1Status && opts.realm1Status !== 200) return new Response('nope', { status: opts.realm1Status })
+      if (opts.realm1NoAuctionList) return jsonResponse({ _links: {} }, { headers: { 'last-modified': LAST_MOD_1 } })
       return jsonResponse(
         {
           auctions: [
@@ -134,6 +145,70 @@ describe('scanRegion', () => {
     expect(data.stats).toMatchObject({ realmsFetched: 1, realmsFailed: 1 })
     expect(data.realms['1']?.stale).toBe(true)
     expect(data.auctions.map((a) => a.cr)).toEqual([2])
+  })
+})
+
+describe('scanRegion: realms without auction data', () => {
+  const realm3Calls = (calls: { url: string }[]) => calls.filter((c) => c.url.includes('/connected-realm/3/auctions')).length
+
+  it('treats a realm that never returns an auction list as empty, not as a failure', async () => {
+    const api = fakeApi({ emptyRealm3: true })
+    const data = await scanRegion({ region: 'us', token: 'tok', season: CURRENT_SEASON, previous: null, concurrency: 2 }, deps(api.fetchFn))
+    expect(data.realms['3']).toMatchObject({ id: 3, names: ['Talebound'], empty: true, fetchedAt: '2026-09-12T06:00:00.000Z' })
+    expect(data.realms['3']?.stale).toBeUndefined()
+    expect(data.errors).toBeUndefined()
+    expect(data.stats).toMatchObject({ realmsTotal: 3, realmsFetched: 3, realmsReused: 0, realmsFailed: 0 })
+    expect(data.auctions.length).toBe(3)
+    // first sighting: retried like a damaged response (3 attempts in the test setup)
+    expect(realm3Calls(api.calls)).toBe(3)
+  })
+
+  it('accepts the answer at once when the previous scan already marked the realm empty', async () => {
+    const api = fakeApi({ emptyRealm3: true })
+    const previous: RegionData = {
+      region: 'us',
+      season: CURRENT_SEASON.id,
+      generatedAt: '2026-09-12T05:40:00Z',
+      realms: { '3': { id: 3, names: ['Talebound'], slugs: ['talebound'], empty: true, fetchedAt: '2026-09-12T05:40:00Z' } },
+      auctions: [],
+    }
+    const data = await scanRegion({ region: 'us', token: 'tok', season: CURRENT_SEASON, previous, concurrency: 2 }, deps(api.fetchFn))
+    expect(realm3Calls(api.calls)).toBe(1)
+    expect(data.realms['3']).toMatchObject({ empty: true, lastModified: LAST_MOD_1 })
+    expect(data.errors).toBeUndefined()
+    expect(data.stats).toMatchObject({ realmsFetched: 3, realmsFailed: 0 })
+  })
+
+  it('keeps the empty mark when the snapshot is unchanged', async () => {
+    const api = fakeApi({ emptyRealm3: true })
+    const previous: RegionData = {
+      region: 'us',
+      season: CURRENT_SEASON.id,
+      generatedAt: '2026-09-12T05:40:00Z',
+      realms: { '3': { id: 3, names: ['Talebound'], slugs: ['talebound'], empty: true, lastModified: LAST_MOD_1, fetchedAt: '2026-09-12T05:40:00Z' } },
+      auctions: [],
+    }
+    const data = await scanRegion({ region: 'us', token: 'tok', season: CURRENT_SEASON, previous, concurrency: 2 }, deps(api.fetchFn))
+    expect(realm3Calls(api.calls)).toBe(1)
+    expect(data.realms['3']).toMatchObject({ empty: true, lastModified: LAST_MOD_1 })
+    expect(data.stats).toMatchObject({ realmsFetched: 2, realmsReused: 1, realmsFailed: 0 })
+  })
+
+  it('still falls back to previous listings when a realm that had listings loses its auction list', async () => {
+    const api = fakeApi({ realm1NoAuctionList: true })
+    const previous: RegionData = {
+      region: 'us',
+      season: CURRENT_SEASON.id,
+      generatedAt: '2026-09-12T05:40:00Z',
+      realms: { '1': { id: 1, names: ['Illidan'], slugs: ['illidan'], lastModified: 'Sat, 12 Sep 2026 04:00:00 GMT', fetchedAt: '2026-09-12T05:40:00Z' } },
+      auctions: [{ id: 99, cr: 1, item: 271444, buyout: 7_000_000 }],
+    }
+    const data = await scanRegion({ region: 'us', token: 'tok', season: CURRENT_SEASON, previous, concurrency: 2 }, deps(api.fetchFn))
+    expect(data.realms['1']).toMatchObject({ stale: true })
+    expect(data.realms['1']?.empty).toBeUndefined()
+    expect(data.auctions.filter((a) => a.cr === 1)).toEqual([{ id: 99, cr: 1, item: 271444, buyout: 7_000_000 }])
+    expect(data.errors?.[0]).toContain('missing auctions array')
+    expect(data.stats).toMatchObject({ realmsFetched: 1, realmsFailed: 1 })
   })
 })
 

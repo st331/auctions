@@ -9,6 +9,9 @@ import { seasonItemIds, type SeasonConfig } from '../shared/season.ts'
 import type { BlizzardAuctionsResponse, RawAuction, RealmInfo, RegionData } from '../shared/types.ts'
 import { describeError, fetchJson, mapConcurrent, type FetchFn, type RetryOptions } from './api.ts'
 
+/** Validation message for an auctions response that carries no "auctions" list. */
+const MISSING_AUCTIONS = 'missing auctions array'
+
 export interface ScanDeps {
   fetchFn: FetchFn
   log: (msg: string) => void
@@ -98,16 +101,22 @@ export async function scanRegion(cfg: ScanRegionConfig, deps: ScanDeps): Promise
     // A realm that was scanned before (even with zero season listings) can be re-used on a 304.
     const canReuse = prev !== undefined && prev.lastModified !== undefined
     const prevAuctions = canReuse ? (previousByRealm.get(crId) ?? []) : undefined
+    const hadListings = (previousByRealm.get(crId)?.length ?? 0) > 0
+    // A realm without auction house data answers without an "auctions" list. The first scan to
+    // see that retries it like a damaged response; once it is marked empty, later scans accept
+    // the answer at once.
+    const knownEmpty = prev?.empty === true && !hadListings
     const label = `[${String(i + 1).padStart(pad, ' ')}/${crIds.length}] ${realm.names.join(', ')}`
     try {
       const res = await fetchJson<BlizzardAuctionsResponse>(deps.fetchFn, auctionsUrl(region, crId), cfg.token, {
         ...retry,
         ifModifiedSince: canReuse ? prev.lastModified : undefined,
-        validate: (j) => (Array.isArray(j?.auctions) ? null : 'missing auctions array'),
+        validate: (j) => (Array.isArray(j?.auctions) || knownEmpty ? null : MISSING_AUCTIONS),
       })
       realm.fetchedAt = deps.now().toISOString()
       if (res.status === 304 && canReuse && prevAuctions) {
         realm.lastModified = prev.lastModified
+        if (prev.empty) realm.empty = true
         auctions.push(...prevAuctions)
         reused++
         log(`${label}: unchanged since ${prev.lastModified}, re-used ${prevAuctions.length} auctions`)
@@ -120,8 +129,17 @@ export async function scanRegion(cfg: ScanRegionConfig, deps: ScanDeps): Promise
       fetched++
       log(`${label}: ${found.length} season BoE auctions of ${res.json?.auctions?.length ?? 0}`)
     } catch (err) {
-      failed++
       const reason = describeError(err)
+      if (reason === MISSING_AUCTIONS && !hadListings) {
+        // Every attempt returned a well-formed answer without an auction list, and the realm had
+        // nothing listed before: it has no auction house data. That is not a failure.
+        realm.empty = true
+        realm.fetchedAt = deps.now().toISOString()
+        fetched++
+        log(`${label}: no auction list in the response; treated as an empty auction house`)
+        return
+      }
+      failed++
       if (prevAuctions) {
         realm.stale = true
         realm.lastModified = prev?.lastModified
