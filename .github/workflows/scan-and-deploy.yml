@@ -4,13 +4,21 @@
 # Required repository secrets:  BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET
 # Optional repository variables: REGIONS (default "us,eu"), SCAN_CONCURRENCY (default 6),
 #                                 SCAN_INTERVAL_SECONDS (default 600)
+#
+# How it keeps running:
+#  * Each run queues the next one (job "queue-next"), so scans start every SCAN_INTERVAL_SECONDS.
+#    That job runs even when the scan or the deploy failed, so one bad run cannot stop the
+#    sequence.
+#  * The cron line is only a backstop that restarts the sequence if a run never got to queue its
+#    successor. GitHub fires it irregularly, often hours apart.
+#  * Once a day the scan commits a price summary to history/. Besides being useful data, that
+#    commit is repository activity: GitHub disables scheduled workflows in public repositories
+#    after 60 days without any, which is what stopped the scans on 2026-11-26.
 name: Scan auctions and deploy
 
 on:
   schedule:
-    # Backstop only: GitHub throttles scheduled workflows heavily (runs were firing every ~3 h
-    # with a */30 schedule), so each run also dispatches the next one itself 10 minutes after
-    # it started (see the last step). Off-peak minutes are used because :00/:30 are congested.
+    # Off-peak minutes are used because :00/:30 are congested.
     - cron: '4,14,24,34,44,54 * * * *'
   push:
   workflow_dispatch:
@@ -20,20 +28,17 @@ on:
         required: false
         type: string
       delay:
-        description: 'Seconds to wait before scanning (set by the self-scheduling chain; leave 0 for a manual run).'
+        description: 'Seconds to wait before scanning (set by the run that queued this one; leave 0 for a manual run).'
         required: false
         default: '0'
         type: string
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-  actions: write # lets a run dispatch the next one
+# Each job asks for exactly the permissions it needs.
+permissions: {}
 
 jobs:
-  # The self-scheduling chain waits here, outside the scan/deploy concurrency group, so a push
-  # that deploys new code never has to wait behind a sleeping run.
+  # A queued run waits here, outside the scan/deploy concurrency group, so a push that deploys
+  # new code never has to wait behind a sleeping run.
   wait:
     if: github.event_name == 'workflow_dispatch' && inputs.delay != '' && inputs.delay != '0'
     runs-on: ubuntu-latest
@@ -50,28 +55,38 @@ jobs:
 
   scan-and-deploy:
     needs: [wait]
-    # Runs after the wait job (or when it was skipped). Pushes only deploy from the repository's
-    # default branch (schedules always run there).
+    # Runs after the wait job, also when that job was skipped or failed. Pushes only deploy from
+    # the repository's default branch (schedules always run there).
     if: >-
-      !cancelled() && (needs.wait.result == 'success' || needs.wait.result == 'skipped') &&
+      !cancelled() &&
+      (needs.wait.result == 'success' || needs.wait.result == 'skipped' || needs.wait.result == 'failure') &&
       (github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: write # commits the daily price summary to history/
+      pages: write
+      id-token: write
+      actions: write # a code push cancels pending scan runs
     # Never run two scans/deploys at the same time; a newer queued run replaces older queued ones.
     concurrency:
       group: scan-and-deploy
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deploy3.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy1.outputs.page_url }}
+    outputs:
+      configured: ${{ steps.config.outputs.configured }}
+      started: ${{ steps.config.outputs.started }}
     steps:
       # Until the Blizzard API secrets exist the job stops here (successfully, so the schedule
-      # does not send a failure e-mail every 30 minutes) and prints a warning instead.
+      # does not send a failure e-mail every few minutes) and prints a warning instead.
       - name: Check configuration
         id: config
         env:
           CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
           if [ -z "$CLIENT_ID" ] || [ -z "$CLIENT_SECRET" ]; then
@@ -80,10 +95,17 @@ jobs:
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
+          # The daily price summary is only committed on the default branch.
+          default_branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch 2>/dev/null || true)
+          if [ -n "$default_branch" ] && [ "$GITHUB_REF_NAME" = "$default_branch" ]; then
+            echo "default_branch=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "default_branch=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      # A code push restarts the scan chain: cancel every waiting/running scheduled or dispatched
-      # run (they would otherwise redeploy the previous code or run alongside the new chain) and
-      # queue a fresh chain after this run's deploy (see the last step).
+      # A code push restarts the scan sequence: cancel every waiting/running scheduled or
+      # dispatched run (they would otherwise redeploy the previous code or run alongside the new
+      # sequence). The queue-next job of this run then starts a fresh one.
       - name: Cancel pending scan runs (code push)
         if: steps.config.outputs.configured == 'true' && github.event_name == 'push'
         env:
@@ -97,7 +119,7 @@ jobs:
               gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true
             done
 
-      # Always build the branch's current tip: a chained run is created up to 10 minutes before it
+      # Always build the branch's current tip: a queued run is created up to 10 minutes before it
       # runs, and its pinned commit would otherwise redeploy code older than a push in between.
       - name: Check out
         if: steps.config.outputs.configured == 'true'
@@ -145,40 +167,119 @@ jobs:
           PREVIOUS_DATA_URL: ${{ steps.pages.outputs.base_url }}/data
           NODE_OPTIONS: --max-old-space-size=4096
 
+      # The first scan of each UTC day appends one line per region to history/<month>.ndjson and
+      # commits it (see src/shared/history.ts). A failure here must never block the deploy; the
+      # last step of this job reports it if the commits stop arriving.
+      - name: Record the daily price summary
+        if: steps.config.outputs.configured == 'true' && steps.config.outputs.default_branch == 'true'
+        continue-on-error: true
+        run: bash scripts/record-history.sh dist/data "$GITHUB_REF_NAME"
+
+      - name: Add the price history to the site
+        if: steps.config.outputs.configured == 'true'
+        run: |
+          mkdir -p dist/history
+          cp history/*.ndjson dist/history/ 2>/dev/null || echo "No price history yet"
+
       - name: Upload Pages artifact
         if: steps.config.outputs.configured == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
+      # GitHub sometimes lists a just-uploaded artifact a few seconds late, and the deploy action
+      # then fails with 'No artifacts named "github-pages" were found'. Give the upload a moment,
+      # and retry the deploy twice before giving up.
+      - name: Let the upload settle
+        if: steps.config.outputs.configured == 'true'
+        run: sleep 8
+
       - name: Deploy to GitHub Pages
         if: steps.config.outputs.configured == 'true'
-        id: deployment
+        id: deploy1
+        continue-on-error: true
         uses: actions/deploy-pages@v5
 
-      # Self-scheduling: queue the next run with a delay so that scans start every
-      # SCAN_INTERVAL_SECONDS (default 600). The next run waits in its own 'wait' job. A push
-      # run (which cancelled the old chain above) starts a fresh chain here.
-      - name: Schedule the next scan
-        if: steps.config.outputs.configured == 'true'
+      - name: Wait before the second deploy attempt
+        if: steps.config.outputs.configured == 'true' && steps.deploy1.outcome == 'failure'
+        run: sleep 20
+
+      - name: Deploy to GitHub Pages (second attempt)
+        if: steps.config.outputs.configured == 'true' && steps.deploy1.outcome == 'failure'
+        id: deploy2
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before the final deploy attempt
+        if: steps.config.outputs.configured == 'true' && steps.deploy2.outcome == 'failure'
+        run: sleep 60
+
+      - name: Deploy to GitHub Pages (final attempt)
+        if: steps.config.outputs.configured == 'true' && steps.deploy2.outcome == 'failure'
+        id: deploy3
+        uses: actions/deploy-pages@v5
+
+      # The daily commit is what keeps GitHub from disabling this scheduled workflow, so make it
+      # loud when it stops: the run turns red while scans and deploys carry on.
+      - name: Check that the daily summary is being committed
+        if: steps.config.outputs.configured == 'true' && steps.config.outputs.default_branch == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          STARTED: ${{ steps.config.outputs.started }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/commits?path=history&per_page=1&sha=$GITHUB_REF_NAME" --jq '.[0].commit.committer.date // empty' 2>/dev/null || true)
+          if [ -z "$last" ]; then
+            echo "::warning title=No daily price summary yet::No commit to history/ was found."
+            exit 0
+          fi
+          age_days=$(( ($(date +%s) - $(date -d "$last" +%s)) / 86400 ))
+          echo "Last commit to history/: $last (${age_days} day(s) ago)"
+          if [ "$age_days" -ge 3 ]; then
+            echo "::error title=Daily price summary is not being committed::The last commit to history/ is ${age_days} days old. GitHub disables scheduled workflows after 60 days without commits, so check the 'Record the daily price summary' step."
+            exit 1
+          fi
+
+  # Queues the next scan. A separate job so that it still runs when the scan job failed, timed
+  # out or never started; only a cancelled run (a code push replaces the sequence) skips it.
+  queue-next:
+    needs: [scan-and-deploy]
+    if: >-
+      !cancelled() && needs.scan-and-deploy.result != 'skipped' &&
+      needs.scan-and-deploy.outputs.configured != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write # dispatches the next run
+    steps:
+      - name: Queue the next scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.scan-and-deploy.outputs.started }}
           INTERVAL: ${{ vars.SCAN_INTERVAL_SECONDS || '600' }}
         run: |
-          # If another scheduled/dispatched run is already waiting or running, it will continue the
-          # chain; queuing a second successor here would start a parallel chain. (A push run has
-          # cancelled those above, so it always starts a new chain.)
+          # If another scheduled/dispatched run is already waiting or running, it continues the
+          # sequence; queuing a second successor here would start a parallel one. (A push run has
+          # cancelled those in its scan job, so it always starts a new sequence.)
           pending=$(gh run list --workflow scan-and-deploy.yml --repo "$GITHUB_REPOSITORY" --limit 30 \
             --json databaseId,status,event \
-            --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID and .event != \"push\" and (.status == \"queued\" or .status == \"in_progress\" or .status == \"waiting\" or .status == \"requested\" or .status == \"pending\"))] | length")
+            --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID and .event != \"push\" and (.status == \"queued\" or .status == \"in_progress\" or .status == \"waiting\" or .status == \"requested\" or .status == \"pending\"))] | length" || echo 0)
           if [ "${pending:-0}" -gt 0 ]; then
             echo "Another scan run is already pending ($pending); not queuing a successor"
             exit 0
           fi
-          elapsed=$(( $(date +%s) - STARTED ))
-          delay=$(( INTERVAL - elapsed ))
-          [ "$delay" -lt 0 ] && delay=0
-          echo "Scan took ${elapsed}s; next scan in ${delay}s"
-          gh workflow run scan-and-deploy.yml --ref "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -f "delay=$delay"
-          echo "Next run queued"
+          # Scans start INTERVAL seconds apart, measured from when this run's scan job started.
+          # A missing or mistyped interval falls back to 10 minutes; 5 minutes is the floor.
+          case "$INTERVAL" in ''|*[!0-9]*) INTERVAL=600;; esac
+          [ "$INTERVAL" -lt 300 ] && INTERVAL=300
+          case "$STARTED" in ''|*[!0-9]*) STARTED=$(date +%s);; esac
+          for attempt in 1 2 3 4 5; do
+            delay=$(( INTERVAL - ($(date +%s) - STARTED) ))
+            [ "$delay" -lt 0 ] && delay=0
+            if gh workflow run scan-and-deploy.yml --ref "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -f "delay=$delay"; then
+              echo "Next scan queued to start in ${delay}s"
+              exit 0
+            fi
+            echo "Could not queue the next scan (attempt $attempt of 5); retrying in $((attempt * 20))s"
+            sleep $((attempt * 20))
+          done
+          echo "::error title=Could not queue the next scan::The scheduled trigger will restart the sequence. If the workflow shows as disabled, enable it on the Actions tab."
+          exit 1

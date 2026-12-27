@@ -6,22 +6,23 @@ want: item, item level / difficulty, socket, secondary stats (with *any / all / 
 option), tertiary stat, maximum buyout and realm. Every listing also shows what it costs in real money, both at your
 own gold price and via the WoW Token.
 
-Everything runs on GitHub: a GitHub Actions workflow scans the auction houses every 30 minutes and deploys the site
-plus fresh data to GitHub Pages. There is no server to maintain.
+Everything runs on GitHub: a GitHub Actions workflow scans the auction houses about every 10 minutes and deploys the
+site plus fresh data to GitHub Pages. There is no server to maintain.
 
 ## How it works
 
 ```
-GitHub Actions (every 30 min)                         GitHub Pages (static)
+GitHub Actions (every ~10 min)                        GitHub Pages (static)
 ┌──────────────────────────────────────┐              ┌──────────────────────────────────┐
 │ 1. build the site (Vite + React)     │   deploy     │ index.html + JS/CSS              │
 │ 2. scanner: Blizzard API ──────────┐ │ ───────────▶ │ data/index.json                  │
 │    • every connected realm         │ │              │ data/<region>.json  (listings)   │
 │    • keep season BoEs w/ buyout    │ │              │ data/bonuses.json   (bonus ids)  │
-│    • skip realms unchanged (304)   │ │              └──────────────────────────────────┘
-│ 3. upload dist/ as Pages artifact  ◀─┘                        │
-└──────────────────────────────────────┘                        ▼
-                                                     Browser: filters, sorting and the real-money
+│    • skip realms unchanged (304)   │ │              │ history/<month>.ndjson (prices)  │
+│ 3. once a day: commit a price      │ │              └──────────────────────────────────┘
+│    summary to history/             │ │                        │
+│ 4. upload dist/ as Pages artifact  ◀─┘                        ▼
+└──────────────────────────────────────┘             Browser: filters, sorting and the real-money
                                                      cost columns run locally; the page reloads
                                                      newer scans on its own.
 ```
@@ -29,7 +30,9 @@ GitHub Actions (every 30 min)                         GitHub Pages (static)
 * `src/shared/` – season configuration, bonus-id decoding (item level, upgrade track, socket, tertiary, secondaries) and the filter logic. Used by both the scanner and the site.
 * `src/scanner/` – Node script run by the workflow. Fetches the connected-realm list, downloads each realm's auction dump in parallel, keeps only the season's BoEs that have a buyout, and writes compact JSON.
 * `src/web/` – the React site.
-* `.github/workflows/scan-and-deploy.yml` – the cron + deploy workflow.
+* `history/` – one small file per month holding a daily price summary per region, item and difficulty. The workflow
+  commits to it once a day (see *Price history*).
+* `.github/workflows/scan-and-deploy.yml` – the scan + deploy workflow.
 
 ## Setup (one time)
 
@@ -50,20 +53,25 @@ GitHub Actions (every 30 min)                         GitHub Pages (static)
 
 From then on a scan runs about every **10 minutes**. Notes:
 
-* GitHub throttles `schedule` triggers heavily (a `*/30` cron fired only every ~3 hours in practice), so the
-  workflow re-queues itself: at the end of each scan it dispatches the next run with a delay so that scans start
-  every `SCAN_INTERVAL_SECONDS` (repository variable, default 600). The delay is spent in a separate `wait` job, so a
-  push that deploys new code never waits behind it. A code push cancels every pending scan run, deploys, and starts
-  a fresh chain, so the site never falls back to older code. The cron line is only a backstop that restarts the chain
-  if a run fails. To pause scanning, disable the workflow on the Actions page.
+* GitHub throttles `schedule` triggers heavily (the cron line often fires hours apart), so each run queues the next
+  one: a separate `queue-next` job dispatches the next run with a delay so that scans start every
+  `SCAN_INTERVAL_SECONDS` (repository variable, default 600, minimum 300). That job runs even when the scan or the
+  deploy failed, so one bad run cannot stop the sequence, and the Pages deploy itself is retried up to three times.
+  The delay is spent in a separate `wait` job, so a push that deploys new code never waits behind it. A code push
+  cancels every pending scan run, deploys, and starts a fresh sequence, so the site never falls back to older code.
+  The cron line is only a backstop. To pause scanning, disable the workflow on the Actions page.
 * The site checks for a newer scan every minute (and whenever its tab becomes visible again) and reloads the listings
   automatically, keeping your filters. The header shows both the scan time and Blizzard's snapshot time.
 * Blizzard refreshes each realm's auction-house snapshot roughly **once per hour**, so scanning more often than that
   mostly re-uses unchanged snapshots (the scanner sends `If-Modified-Since` and skips realms that have not changed).
 * Public repositories get unlimited Actions minutes. A private repository's free quota (2,000 min/month) is **not**
-  enough for a 30-minute schedule; use a public repo or a longer interval.
-* GitHub automatically disables scheduled workflows in repositories that have had **no commits for 60 days**. Any
-  push re-enables them (or re-enable under Actions).
+  enough for a 10-minute schedule; use a public repo or a much longer interval.
+* GitHub automatically disables scheduled workflows in public repositories after **60 days without repository
+  activity**, and a disabled workflow ignores its schedule and manual dispatches alike (this stopped the scans for a
+  month in late 2026). The daily price-summary commit keeps the repository active, so the cut-off no longer triggers.
+  If those commits ever stop, the scan run turns red after three days with "Daily price summary is not being
+  committed". If scanning does get disabled, open Actions → *Scan auctions and deploy*, click **Enable workflow**, then
+  **Run workflow**.
 * If a scan cannot download some realms it re-uses those realms' data from the previous deploy and marks them
   *stale* in the UI; if Blizzard's API is down entirely the workflow fails and the previous deployment stays live.
 
@@ -92,6 +100,26 @@ From then on a scan runs about every **10 minutes**. Notes:
   remembered in that browser). The *Your rate* column shows each buyout at that price, and the *Via token* column shows
   what the same gold would cost through WoW Tokens at the region's current token price (US$20, €20, ₩22,000 or NT$500
   per token). The line above the table shows both rates per million gold, so you can see which way is cheaper.
+
+## Price history
+
+The first scan of each UTC day appends one line per region to `history/<YYYY-MM>.ndjson` and commits it to the default
+branch as `github-actions[bot]`. Each line is one JSON object:
+
+```json
+{"date":"2026-12-27","region":"eu","season":"midnight-s2","generatedAt":"2026-12-27T08:58:08.238Z",
+ "snapshot":"2026-12-27T08:22:37.000Z","token":474490,"listings":14107,
+ "items":{"271441":{"heroic":{"n":648,"min":10000,"med":45526,"sock":21991},"mythic":{"n":374,"min":99900,"med":326792,"sock":158000}}}}
+```
+
+`items` maps item id → difficulty (`lfr`, `normal`, `heroic`, `mythic`) → `n` listings, `min` cheapest buyout, `med`
+median buyout and `sock` cheapest listing with a socket, all in gold; `token` is the WoW Token price in gold. (The
+example is wrapped and shortened; real lines are unwrapped and list every item.) The files are also published with the
+site under `history/`, so a price chart can be built on them later.
+
+A day is recorded once, and only from a scan that read at least 90% of the realms. Besides being data, the daily
+commit is what keeps the repository active for GitHub (see the note on the 60-day rule above).
+`npm run history -- --data <scan output dir> --out history` runs the same step by hand.
 
 ## Local development
 
